@@ -12,7 +12,8 @@ local LrStringUtils   = import 'LrStringUtils'
 local LrTasks         = import 'LrTasks'
 local LrView          = import 'LrView'
 
-local S3Upload = require 'S3Upload'
+local S3Upload   = require 'S3Upload'
+local VideoTools = require 'VideoTools'
 
 -- Path to the signing helper bundled inside the plugin folder
 local signingHelperPath = LrPathUtils.child(_PLUGIN.path, 'light3-sign')
@@ -239,6 +240,32 @@ local function sectionsForTopOfDialog(f, propertyTable)
           },
         },
 
+        -- Video re-encoding
+        f:separator { fill_horizontal = 1 },
+        f:row {
+          f:static_text { title = 'Videos', width = 120 },
+          f:checkbox {
+            title = 'Re-encode with avconvert before upload (macOS)',
+            value = bind 'compressVideos',
+          },
+        },
+        f:row {
+          f:static_text { title = 'Video size', width = 120 },
+          f:popup_menu {
+            value   = bind 'videoPreset',
+            items   = VideoTools.PRESETS,
+            enabled = bind 'compressVideos',
+          },
+        },
+        f:row {
+          f:static_text { title = '', width = 120 },
+          f:static_text {
+            title      = 'Much smaller than Lightroom\'s video presets; never upscales. Location metadata is removed.',
+            text_color = LrColor(0.5, 0.5, 0.5),
+            fill_horizontal = 1,
+          },
+        },
+
         -- File naming template
         f:separator { fill_horizontal = 1 },
         f:row {
@@ -337,6 +364,7 @@ local function processRenderedPhotos(functionContext, exportContext)
   local renderedKeys = {}
   local keyRenames   = {}   -- { [oldKey] = newKey } for photos whose key changed
   local uuidToNewKey = {}   -- { [uuid]   = newKey } for photos rendered this session
+  local renderedMedia = {}  -- { [key] = { w = , h = } } for videos rendered this session
 
   for i, rendition in exportSession:renditions { stopIfCanceled = true } do
     progressScope:setPortionComplete(i - 1, nPhotos)
@@ -347,6 +375,16 @@ local function processRenderedPhotos(functionContext, exportContext)
     if success then
       local localPath = pathOrMessage
       local uuid      = (rendition.photo and rendition.photo:getRawMetadata('uuid')) or 'nouuid'
+      local isVideo   = rendition.photo and rendition.photo:getRawMetadata('isVideo')
+
+      if isVideo and exportSettings.compressVideos then
+        progressScope:setCaption('Re-encoding ' .. LrPathUtils.leafName(localPath))
+        local note
+        localPath, note = VideoTools.compress(localPath, exportSettings.videoPreset)
+        if note then
+          LrDialogs.showBezel('Light3: video uploaded as rendered (' .. note .. ')')
+        end
+      end
       local filename  = buildFilename(fileNamingTemplate, i, nPhotos, localPath, collectionName, uuid)
       local key       = keyPrefix .. filename
 
@@ -358,6 +396,13 @@ local function processRenderedPhotos(functionContext, exportContext)
 
       if uuid ~= 'nouuid' then uuidToNewKey[uuid] = key end
       table.insert(renderedKeys, key)
+
+      -- Record the display size so a site can lay out the video without
+      -- downloading it (order.json "media").
+      if isVideo then
+        local w, h = VideoTools.dimensions(localPath)
+        if w then renderedMedia[key] = { w = w, h = h } end
+      end
 
       progressScope:setCaption('Uploading ' .. filename)
 
@@ -386,32 +431,76 @@ local function processRenderedPhotos(functionContext, exportContext)
   end
 
   if not progressScope:isCanceled() and #renderedKeys > 0 then
-    updateOrderJson(exportSettings, manifestKey, collectionName, renderedKeys, keyRenames, uuidToNewKey, pubCollection)
+    updateOrderJson(exportSettings, manifestKey, collectionName, renderedKeys, keyRenames, uuidToNewKey, pubCollection, renderedMedia)
   end
 
   progressScope:done()
 end
 
 -- ---------------------------------------------------------------------------
--- Write an ordered list of S3 keys as order.json to the bucket.
+-- order.json
+--
+--   {"collection": "...", "prefix": "...", "photos": [key, ...],
+--    "media": {key: {"w": 1280, "h": 720}, ...}}
+--
+-- "media" holds the display size of videos (photos carry their own), so a site
+-- can lay a video out without downloading it. It is optional and only lists
+-- keys that are also in "photos".
 -- ---------------------------------------------------------------------------
 
-local function writeOrderJson(publishSettings, orderedKeys, collectionName, manifestKey)
+local function jsonString(s)
+  return '"' .. tostring(s):gsub('\\', '\\\\'):gsub('"', '\\"') .. '"'
+end
+
+-- Parse the "media" map out of an existing order.json.
+local function parseMedia(orderJson)
+  local media = {}
+  local block = orderJson and orderJson:match('"media"%s*:%s*(%b{})')
+  if block then
+    for key, w, h in block:gmatch('"([^"]+)"%s*:%s*{%s*"w"%s*:%s*(%d+)%s*,%s*"h"%s*:%s*(%d+)%s*}') do
+      media[key] = { w = tonumber(w), h = tonumber(h) }
+    end
+  end
+  return media
+end
+
+-- Read the "media" map of the manifest currently in the bucket.
+local function readManifestMedia(publishSettings, manifestKey)
+  if not manifestKey or manifestKey == '' then return {} end
+  local orderJson = S3Upload.getContent {
+    key               = manifestKey,
+    endpoint          = publishSettings.endpoint,
+    bucket            = publishSettings.bucket,
+    region            = publishSettings.region or 'auto',
+    accessKeyId       = publishSettings.accessKeyId,
+    secretAccessKey   = publishSettings.secretAccessKey,
+    signingHelperPath = signingHelperPath,
+  }
+  return parseMedia(orderJson)
+end
+
+-- Write an ordered list of S3 keys as order.json to the bucket.
+local function writeOrderJson(publishSettings, orderedKeys, collectionName, manifestKey, media)
   if not orderedKeys or #orderedKeys == 0 then return end
   if not manifestKey or manifestKey == '' then return end
 
   local prefix = orderedKeys[1]:match('^(.*/)') or ''
 
-  local keyStrings = {}
+  local keyStrings, mediaStrings = {}, {}
   for _, k in ipairs(orderedKeys) do
-    table.insert(keyStrings, '"' .. k:gsub('\\', '\\\\'):gsub('"', '\\"') .. '"')
+    table.insert(keyStrings, jsonString(k))
+    local m = media and media[k]
+    if m and m.w and m.h then
+      table.insert(mediaStrings, string.format('%s:{"w":%d,"h":%d}', jsonString(k), m.w, m.h))
+    end
   end
 
   local json = string.format(
-    '{"collection":"%s","prefix":"%s","photos":[%s]}',
-    (collectionName or ''):gsub('\\', '\\\\'):gsub('"', '\\"'),
-    prefix:gsub('\\', '\\\\'):gsub('"', '\\"'),
-    table.concat(keyStrings, ',')
+    '{"collection":%s,"prefix":%s,"photos":[%s]%s}',
+    jsonString(collectionName or ''),
+    jsonString(prefix),
+    table.concat(keyStrings, ','),
+    #mediaStrings > 0 and (',"media":{' .. table.concat(mediaStrings, ',') .. '}') or ''
   )
 
   local ok, err = S3Upload.putContent {
@@ -437,8 +526,18 @@ end
 -- yet (first publish of a collection).
 -- ---------------------------------------------------------------------------
 
-updateOrderJson = function(publishSettings, manifestKey, collectionName, renderedKeys, keyRenames, uuidToNewKey, pubCollection)
+updateOrderJson = function(publishSettings, manifestKey, collectionName, renderedKeys, keyRenames, uuidToNewKey, pubCollection, renderedMedia)
   local finalKeys = {}
+
+  -- Sizes from the last manifest (following renamed keys), updated with the
+  -- videos rendered in this session.
+  local media = {}
+  for key, m in pairs(readManifestMedia(publishSettings, manifestKey)) do
+    media[keyRenames[key] or key] = m
+  end
+  for key, m in pairs(renderedMedia or {}) do
+    media[key] = m
+  end
 
   if pubCollection then
     -- Build uuid → current key: existing remote IDs, overridden by just-rendered keys.
@@ -480,7 +579,7 @@ updateOrderJson = function(publishSettings, manifestKey, collectionName, rendere
     finalKeys = renderedKeys
   end
 
-  writeOrderJson(publishSettings, finalKeys, collectionName, manifestKey)
+  writeOrderJson(publishSettings, finalKeys, collectionName, manifestKey, media)
 end
 
 -- ---------------------------------------------------------------------------
@@ -526,7 +625,8 @@ local function imposeSortOrderOnPublishedCollection(publishSettings, info, remot
   local _, manifestKey = storageLayout(publishSettings, collectionPath)
   local collectionName = collectionPath:match('([^/]+)$') or ''
 
-  writeOrderJson(publishSettings, finalKeys, collectionName, manifestKey)
+  writeOrderJson(publishSettings, finalKeys, collectionName, manifestKey,
+    readManifestMedia(publishSettings, manifestKey))
 end
 
 -- ---------------------------------------------------------------------------
@@ -605,7 +705,7 @@ local function deletePhotosFromPublishedCollection(publishSettings, arrayOfPhoto
           end
         end
       end
-      writeOrderJson(publishSettings, remainingKeys, collectionName, manifestKey)
+      writeOrderJson(publishSettings, remainingKeys, collectionName, manifestKey, parseMedia(orderJson))
     end
   end
 end
@@ -640,6 +740,8 @@ return {
     { key = 'fileNamingTemplate', default = '<file>' },
     { key = 'flatStorage',        default = false },
     { key = 'manifestPrefix',     default = 'manifests/' },
+    { key = 'compressVideos',     default = false },
+    { key = 'videoPreset',        default = VideoTools.DEFAULT_PRESET },
   },
 
   -- Core publish callbacks
