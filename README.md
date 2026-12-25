@@ -56,6 +56,7 @@ Works with **Cloudflare R2**, **AWS S3**, **Backblaze B2**, **MinIO**, and any o
   - [Sort order](#sort-order)
     - [Pushing a new order without re-uploading](#pushing-a-new-order-without-re-uploading)
   - [Re-publishing](#re-publishing)
+  - [Videos](#videos)
   - [Removing photos](#removing-photos)
 - [Provider-specific setup](#provider-specific-setup)
   - [Cloudflare R2](#cloudflare-r2)
@@ -253,6 +254,24 @@ Example `order.json` for a collection at `Weddings/Smith_2026/`:
 
 `order.json` is updated on every publish, including when photos are removed.
 
+Collections with videos also get a `media` map with each video's display size (rotation applied), so a site can lay out a video tile without downloading the file. Photos carry their own size and are not listed:
+
+```json
+{
+  "collection": "Smith_2026",
+  "prefix": "Weddings/Smith_2026/",
+  "photos": [
+    "Weddings/Smith_2026/00001_DSC_0042.jpg",
+    "Weddings/Smith_2026/00002_IMG_0291.mp4"
+  ],
+  "media": {
+    "Weddings/Smith_2026/00002_IMG_0291.mp4": { "w": 720, "h": 1280 }
+  }
+}
+```
+
+A video's size is recorded when it is rendered, and carried over on later publishes. For a video published with an earlier version of Light3, *Mark to Republish* it once.
+
 #### Pushing a new order without re-uploading
 
 Reordering photos does not mark anything as modified, so the **Publish** button stays inactive. To push the new order, right-click the published collection and choose **Publish Now**. This runs a publish cycle with nothing to render — no image is re-uploaded — and Light3 rewrites `order.json` alone.
@@ -262,6 +281,19 @@ Avoid *Mark to Republish* for a pure reorder: it flags every photo as modified, 
 ### Re-publishing
 
 Lightroom tracks which photos have been published. If you edit a photo and re-publish, only changed photos are re-uploaded.
+
+When a re-published photo gets a new key (a changed naming template, a video re-encoded to `.mp4`), Light3 deletes the object under its old key, unless another photo of the collection now uses it. Under flat storage old objects are left alone, as they may back other collections.
+
+### Videos
+
+Light3 uploads videos like photos when **Include Video Files** is on in the publish service's video settings. Lightroom's own H.264 presets are fixed and produce large files, so Light3 can re-encode each rendered video before upload:
+
+1. In the publish service settings, tick **Videos → Re-encode with avconvert before upload** and pick a **Video size** (default 1280×720).
+2. Set Lightroom's **Video Format** to H.264 and **Quality** to **Max**, so the re-encode is the only lossy step. A lower Lightroom quality also caps the size: avconvert never upscales.
+
+Re-encoding uses `avconvert`, which ships with macOS. It writes fast-start MP4 files (playback starts while the file downloads) and removes location and other privacy-sensitive metadata. If `avconvert` is missing or fails, or the re-encode would save less than 10%, Light3 uploads Lightroom's file unchanged. A video from another container (`IMG_0291.MOV`) is uploaded as `IMG_0291_MOV.mp4`, so two files of the same name cannot land on one key.
+
+To re-encode videos that are already published, select them in the published collection, choose *Mark to Republish*, and click **Publish**.
 
 ### Removing photos
 
@@ -332,6 +364,7 @@ Light3/
 │   ├── Info.lua                # Plugin manifest
 │   ├── S3PublishSupport.lua    # Publish service UI and callbacks
 │   ├── S3Upload.lua            # Upload/delete via presigned URLs + curl
+│   ├── VideoTools.lua          # Video re-encoding (avconvert) and display size
 │   ├── S3_small.png            # Plugin icon
 │   └── light3-sign             # Signing helper binary (built locally or via CI, not in git)
 ├── signing-helper-go/
