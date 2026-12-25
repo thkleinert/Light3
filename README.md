@@ -282,6 +282,8 @@ Avoid *Mark to Republish* for a pure reorder: it flags every photo as modified, 
 
 Lightroom tracks which photos have been published. If you edit a photo and re-publish, only changed photos are re-uploaded.
 
+When a re-published photo gets a new key (a changed naming template, a video re-encoded to `.mp4`), Light3 deletes the object under its old key, unless another photo of the collection now uses it. Under flat storage old objects are left alone, as they may back other collections.
+
 ### Videos
 
 Light3 uploads videos like photos when **Include Video Files** is on in the publish service's video settings. Lightroom's own H.264 presets are fixed and produce large files, so Light3 can re-encode each rendered video before upload:
@@ -289,7 +291,7 @@ Light3 uploads videos like photos when **Include Video Files** is on in the publ
 1. In the publish service settings, tick **Videos → Re-encode with avconvert before upload** and pick a **Video size** (default 1280×720).
 2. Set Lightroom's **Video Format** to H.264 and **Quality** to **Max**, so the re-encode is the only lossy step. A lower Lightroom quality also caps the size: avconvert never upscales.
 
-Re-encoding uses `avconvert`, which ships with macOS. It writes fast-start MP4 files (playback starts while the file downloads) and removes location and other privacy-sensitive metadata. If `avconvert` is missing or fails, or the re-encode would not be smaller, Light3 uploads Lightroom's file unchanged.
+Re-encoding uses `avconvert`, which ships with macOS. It writes fast-start MP4 files (playback starts while the file downloads) and removes location and other privacy-sensitive metadata. If `avconvert` is missing or fails, or the re-encode would save less than 10%, Light3 uploads Lightroom's file unchanged. A video from another container (`IMG_0291.MOV`) is uploaded as `IMG_0291_MOV.mp4`, so two files of the same name cannot land on one key.
 
 To re-encode videos that are already published, select them in the published collection, choose *Mark to Republish*, and click **Publish**.
 

@@ -136,12 +136,14 @@ end
 -- Public: download an object from S3 and return its contents as a string
 -- params: key, endpoint, bucket, region,
 --         accessKeyId, secretAccessKey, signingHelperPath
--- Returns: content (string) or nil on error
+-- Returns: content (string), or nil plus the HTTP status (nil if the request
+--          could not be made) so callers can tell "no such object" (404)
+--          from a failed read
 -- ---------------------------------------------------------------------------
 
 function M.getContent(params)
   local presignedUrl = getPresignedUrl(params, 'GET')
-  if not presignedUrl then return nil end
+  if not presignedUrl then return nil, nil end
 
   local statusFile = tmpPath('getstatus')
   local bodyFile   = tmpPath('get')
@@ -158,7 +160,7 @@ function M.getContent(params)
   if status == 200 then
     return body
   end
-  return nil
+  return nil, status
 end
 
 -- ---------------------------------------------------------------------------

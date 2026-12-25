@@ -13,6 +13,7 @@ such as location stripped.
 local VideoTools = {}
 
 local AVCONVERT = '/usr/bin/avconvert'
+local MIN_SAVING = 0.9   -- keep the rendition unless the re-encode is 10% smaller
 
 -- Presets offered in the settings dialog. avconvert never upscales: a source
 -- smaller than the preset keeps its size and is only re-encoded.
@@ -38,8 +39,16 @@ end
 
 -- Re-encode `sourcePath` with avconvert. Must run inside an LrTasks task.
 -- Returns the path of the smaller file to upload: the re-encoded one, or
--- `sourcePath` itself when avconvert is unavailable, fails, or would not save
--- anything. The second return value explains a fallback (nil on success).
+-- `sourcePath` itself when avconvert is unavailable, fails, or would save less
+-- than 10%. The second return value explains a fallback (nil on success).
+--
+-- The re-encode is written to a folder of its own, so it can never clash with
+-- another rendition of the same run, and is named after the rendition with an
+-- .mp4 extension: IMG_1.mp4 stays IMG_1.mp4 (the S3 key does not change).
+-- A source in another container keeps its extension in the name, so that
+-- IMG_1.MOV and IMG_1.MP4 from the same folder cannot end up on one key:
+-- IMG_1.MOV becomes IMG_1_MOV.mp4. Remove the file with VideoTools.cleanup
+-- once it is uploaded.
 function VideoTools.compress(sourcePath, preset)
   local LrFileUtils = import 'LrFileUtils'
   local LrPathUtils = import 'LrPathUtils'
@@ -49,8 +58,17 @@ function VideoTools.compress(sourcePath, preset)
     return sourcePath, 'avconvert not found (requires macOS)'
   end
 
-  local base   = LrPathUtils.removeExtension(sourcePath)
-  local output = base .. '.light3.mp4'
+  local ext  = LrPathUtils.extension(sourcePath) or ''
+  local name = LrPathUtils.removeExtension(LrPathUtils.leafName(sourcePath))
+  if ext:lower() ~= 'mp4' then
+    name = name .. '_' .. (ext ~= '' and ext:upper() or 'VIDEO')
+  end
+
+  local dir = LrFileUtils.chooseUniqueFileName(
+    LrPathUtils.child(LrPathUtils.getStandardFilePath('temp'), 'light3-video'))
+  LrFileUtils.createAllDirectories(dir)
+  local output = LrPathUtils.child(dir, name .. '.mp4')
+
   local cmd = string.format('%s --preset %s --source %s --output %s --replace',
     AVCONVERT, shellQuote(preset or VideoTools.DEFAULT_PRESET),
     shellQuote(sourcePath), shellQuote(output))
@@ -58,24 +76,26 @@ function VideoTools.compress(sourcePath, preset)
   local status = LrTasks.execute(cmd)
   local outSize, inSize = fileSize(output), fileSize(sourcePath)
   if status ~= 0 or not outSize or outSize == 0 then
-    if LrFileUtils.exists(output) then LrFileUtils.delete(output) end
+    LrFileUtils.delete(dir)
     return sourcePath, 'avconvert failed (exit ' .. tostring(status) .. ')'
   end
-  if inSize and outSize >= inSize then
-    LrFileUtils.delete(output)
-    return sourcePath, 'already smaller than the re-encode'
+  -- A second lossy encode is only worth it if it saves a real amount.
+  if inSize and outSize > inSize * MIN_SAVING then
+    LrFileUtils.delete(dir)
+    return sourcePath, 'already efficiently encoded'
   end
+  return output, nil
+end
 
-  -- Keep the rendition's own name so the S3 key does not change; only the
-  -- extension follows the new container.
-  local final = base .. '.mp4'
-  if final ~= sourcePath then
-    if LrFileUtils.exists(final) then LrFileUtils.delete(final) end
-  else
-    LrFileUtils.delete(sourcePath)
+-- Delete a file returned by VideoTools.compress, with its folder. Does nothing
+-- for any other path (such as the rendition itself).
+function VideoTools.cleanup(path)
+  local LrFileUtils = import 'LrFileUtils'
+  local LrPathUtils = import 'LrPathUtils'
+  local dir = path and LrPathUtils.parent(path)
+  if dir and LrPathUtils.leafName(dir):match('^light3%-video') then
+    LrFileUtils.delete(dir)
   end
-  LrFileUtils.move(output, final)
-  return final, nil
 end
 
 -- ---------------------------------------------------------------------------

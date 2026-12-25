@@ -356,6 +356,15 @@ local function processRenderedPhotos(functionContext, exportContext)
   local collectionName = collectionPath:match('([^/]+)$') or ''
   local keyPrefix, manifestKey = storageLayout(exportSettings, collectionPath)
 
+  -- Where the manifest was last written, before this run re-records it: after
+  -- a rename it still holds the video sizes (order.json "media").
+  local previousManifestKey
+  local okPrev, previousPath = pcall(function() return pubCollection and pubCollection:getRemoteId() end)
+  if okPrev and type(previousPath) == 'string' and previousPath ~= '' and previousPath ~= collectionPath then
+    local _, key = storageLayout(exportSettings, previousPath)
+    previousManifestKey = key
+  end
+
   -- Record the collection path as the remote collection id so the sort-order
   -- callback can find the manifest without rebuilding the path from `info`.
   pcall(function() exportSession:recordRemoteCollectionId(collectionPath) end)
@@ -365,6 +374,8 @@ local function processRenderedPhotos(functionContext, exportContext)
   local keyRenames   = {}   -- { [oldKey] = newKey } for photos whose key changed
   local uuidToNewKey = {}   -- { [uuid]   = newKey } for photos rendered this session
   local renderedMedia = {}  -- { [key] = { w = , h = } } for videos rendered this session
+  local replacedKeys  = {}  -- old keys of photos uploaded under a new key this session
+  local warnedVideo   = false
 
   for i, rendition in exportSession:renditions { stopIfCanceled = true } do
     progressScope:setPortionComplete(i - 1, nPhotos)
@@ -381,7 +392,8 @@ local function processRenderedPhotos(functionContext, exportContext)
         progressScope:setCaption('Re-encoding ' .. LrPathUtils.leafName(localPath))
         local note
         localPath, note = VideoTools.compress(localPath, exportSettings.videoPreset)
-        if note then
+        if note and not warnedVideo then
+          warnedVideo = true
           LrDialogs.showBezel('Light3: video uploaded as rendered (' .. note .. ')')
         end
       end
@@ -417,11 +429,16 @@ local function processRenderedPhotos(functionContext, exportContext)
         signingHelperPath = signingHelperPath,
       }
 
+      VideoTools.cleanup(localPath)
+
       if uploadOk then
         rendition:recordPublishedPhotoId(key)
         rendition:recordPublishedPhotoUrl(
           exportSettings.endpoint .. '/' .. bucket .. '/' .. key
         )
+        if oldKey and oldKey ~= '' and oldKey ~= key then
+          table.insert(replacedKeys, oldKey)
+        end
       else
         rendition:uploadFailed(uploadErr or 'Upload failed')
       end
@@ -430,8 +447,38 @@ local function processRenderedPhotos(functionContext, exportContext)
     end
   end
 
+  -- A photo uploaded under a new key (a video re-encoded to .mp4, a changed
+  -- naming template, a renamed collection) leaves its old object behind.
+  -- In nested storage that object belongs to this collection alone, so remove
+  -- it - unless another photo now uses the key, as when <sequence> names swap.
+  if #replacedKeys > 0 and not exportSettings.flatStorage then
+    local inUse = {}
+    for _, key in ipairs(renderedKeys) do inUse[key] = true end
+    for _, pubPhoto in ipairs((pubCollection and pubCollection:getPublishedPhotos()) or {}) do
+      local photo = type(pubPhoto.getPhoto) == 'function' and pubPhoto:getPhoto()
+      local uuid  = photo and photo:getRawMetadata('uuid')
+      local remoteId = pubPhoto:getRemoteId()
+      if remoteId and remoteId ~= '' and not (uuid and uuidToNewKey[uuid]) then
+        inUse[remoteId] = true
+      end
+    end
+    for _, oldKey in ipairs(replacedKeys) do
+      if not inUse[oldKey] then
+        S3Upload.delete {
+          key               = oldKey,
+          endpoint          = exportSettings.endpoint,
+          bucket            = bucket,
+          region            = exportSettings.region or 'auto',
+          accessKeyId       = exportSettings.accessKeyId,
+          secretAccessKey   = exportSettings.secretAccessKey,
+          signingHelperPath = signingHelperPath,
+        }
+      end
+    end
+  end
+
   if not progressScope:isCanceled() and #renderedKeys > 0 then
-    updateOrderJson(exportSettings, manifestKey, collectionName, renderedKeys, keyRenames, uuidToNewKey, pubCollection, renderedMedia)
+    updateOrderJson(exportSettings, manifestKey, collectionName, renderedKeys, keyRenames, uuidToNewKey, pubCollection, renderedMedia, previousManifestKey)
   end
 
   progressScope:done()
@@ -452,22 +499,66 @@ local function jsonString(s)
   return '"' .. tostring(s):gsub('\\', '\\\\'):gsub('"', '\\"') .. '"'
 end
 
--- Parse the "media" map out of an existing order.json.
+-- Read one JSON string starting at the opening quote at `i`. Returns the
+-- unescaped string and the index after the closing quote, or nil.
+local JSON_ESCAPES = { ['"'] = '"', ['\\'] = '\\', ['/'] = '/', b = '\b', f = '\f', n = '\n', r = '\r', t = '\t' }
+local function readJsonString(text, i)
+  if text:sub(i, i) ~= '"' then return nil end
+  local out, pos = {}, i + 1
+  while pos <= #text do
+    local c = text:sub(pos, pos)
+    if c == '"' then
+      return table.concat(out), pos + 1
+    elseif c == '\\' then
+      local e = text:sub(pos + 1, pos + 1)
+      if e == 'u' then
+        local code = tonumber(text:sub(pos + 2, pos + 5), 16)
+        if not code then return nil end
+        -- Light3 never writes \u escapes; keep ASCII, drop anything else.
+        if code < 128 then table.insert(out, string.char(code)) end
+        pos = pos + 6
+      elseif JSON_ESCAPES[e] then
+        table.insert(out, JSON_ESCAPES[e])
+        pos = pos + 2
+      else
+        return nil
+      end
+    else
+      table.insert(out, c)
+      pos = pos + 1
+    end
+  end
+  return nil
+end
+
+-- Parse the "media" map out of an existing order.json. Walks the object
+-- string by string, so braces or quotes inside keys do not upset it.
 local function parseMedia(orderJson)
   local media = {}
-  local block = orderJson and orderJson:match('"media"%s*:%s*(%b{})')
-  if block then
-    for key, w, h in block:gmatch('"([^"]+)"%s*:%s*{%s*"w"%s*:%s*(%d+)%s*,%s*"h"%s*:%s*(%d+)%s*}') do
-      media[key] = { w = tonumber(w), h = tonumber(h) }
-    end
+  if not orderJson then return media end
+  local _, afterLabel = orderJson:find('"media"%s*:%s*{')
+  if not afterLabel then return media end
+  local pos = afterLabel + 1
+  while true do
+    pos = orderJson:find('[^%s,]', pos)
+    if not pos or orderJson:sub(pos, pos) == '}' then break end
+    local key, nextPos = readJsonString(orderJson, pos)
+    if not key then break end
+    local w, h, stop = orderJson:match('^%s*:%s*{%s*"w"%s*:%s*(%d+)%s*,%s*"h"%s*:%s*(%d+)%s*}()', nextPos)
+    if not w then break end
+    media[key] = { w = tonumber(w), h = tonumber(h) }
+    pos = stop
   end
   return media
 end
 
--- Read the "media" map of the manifest currently in the bucket.
+-- Read the "media" map of the manifest at `manifestKey`. Returns the map
+-- (empty when there is no manifest yet), or nil and a message when the
+-- manifest could not be read - then it must not be rewritten, or the sizes of
+-- every video not rendered in this run would be lost.
 local function readManifestMedia(publishSettings, manifestKey)
   if not manifestKey or manifestKey == '' then return {} end
-  local orderJson = S3Upload.getContent {
+  local orderJson, status = S3Upload.getContent {
     key               = manifestKey,
     endpoint          = publishSettings.endpoint,
     bucket            = publishSettings.bucket,
@@ -476,7 +567,21 @@ local function readManifestMedia(publishSettings, manifestKey)
     secretAccessKey   = publishSettings.secretAccessKey,
     signingHelperPath = signingHelperPath,
   }
-  return parseMedia(orderJson)
+  if orderJson then return parseMedia(orderJson) end
+  if status == 404 then return {} end
+  return nil, string.format('Could not read %s (HTTP %s), so it was not rewritten. '
+    .. 'Use Publish Now on the collection to try again.', manifestKey, tostring(status or 'error'))
+end
+
+-- The sizes to carry over: from the manifest at `manifestKey`, or - when there
+-- is none yet, as after a rename - from the one at `fallbackKey`.
+local function loadMedia(publishSettings, manifestKey, fallbackKey)
+  local media, err = readManifestMedia(publishSettings, manifestKey)
+  if media and next(media) == nil and fallbackKey and fallbackKey ~= manifestKey then
+    local older = readManifestMedia(publishSettings, fallbackKey)
+    if older then media = older end
+  end
+  return media, err
 end
 
 -- Write an ordered list of S3 keys as order.json to the bucket.
@@ -526,13 +631,18 @@ end
 -- yet (first publish of a collection).
 -- ---------------------------------------------------------------------------
 
-updateOrderJson = function(publishSettings, manifestKey, collectionName, renderedKeys, keyRenames, uuidToNewKey, pubCollection, renderedMedia)
+updateOrderJson = function(publishSettings, manifestKey, collectionName, renderedKeys, keyRenames, uuidToNewKey, pubCollection, renderedMedia, previousManifestKey)
   local finalKeys = {}
 
   -- Sizes from the last manifest (following renamed keys), updated with the
   -- videos rendered in this session.
+  local previous, readErr = loadMedia(publishSettings, manifestKey, previousManifestKey)
+  if not previous then
+    LrDialogs.message('Light3: order.json not updated', readErr, 'critical')
+    return
+  end
   local media = {}
-  for key, m in pairs(readManifestMedia(publishSettings, manifestKey)) do
+  for key, m in pairs(previous) do
     media[keyRenames[key] or key] = m
   end
   for key, m in pairs(renderedMedia or {}) do
@@ -625,8 +735,18 @@ local function imposeSortOrderOnPublishedCollection(publishSettings, info, remot
   local _, manifestKey = storageLayout(publishSettings, collectionPath)
   local collectionName = collectionPath:match('([^/]+)$') or ''
 
-  writeOrderJson(publishSettings, finalKeys, collectionName, manifestKey,
-    readManifestMedia(publishSettings, manifestKey))
+  local fallbackKey
+  local recorded = tostring((info and info.remoteCollectionId) or '')
+  if recorded ~= '' and recorded ~= collectionPath then
+    local _, key = storageLayout(publishSettings, recorded)
+    fallbackKey = key
+  end
+  local media, readErr = loadMedia(publishSettings, manifestKey, fallbackKey)
+  if not media then
+    LrDialogs.message('Light3: order.json not updated', readErr, 'critical')
+    return
+  end
+  writeOrderJson(publishSettings, finalKeys, collectionName, manifestKey, media)
 end
 
 -- ---------------------------------------------------------------------------
