@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.4.0](https://github.com/thkleinert/Light3/compare/v1.3.1...v1.4.0) (2026-12-25)
+
+
+### Features
+
+* re-encode videos with avconvert and record their size in order.json ([#39](https://github.com/thkleinert/Light3/issues/39)) ([8401199](https://github.com/thkleinert/Light3/commit/84011993218db156061885595357e5829e2c14b0))
+
 ## [1.3.1](https://github.com/thkleinert/Light3/compare/v1.3.0...v1.3.1) (2026-08-22)
 
 
